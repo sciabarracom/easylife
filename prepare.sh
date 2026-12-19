@@ -36,7 +36,12 @@ if which k3s-killall.sh
 then sudo k3s-killall.sh &&  sudo k3s-uninstall.sh
 fi
 
-curl -sfL https://get.k3s.io | sudo sh -s - --node-name trustant
+# Pinned: the installer otherwise takes whatever k3s is current that day, so two
+# builds of the same sources ship different clusters (0.9.0+26k08p23 got
+# v1.37.2+k3s1, 0.9.0+26l19m48 got v1.37.4+k3s1). To upgrade, change it here.
+K3S_VERSION="${K3S_VERSION:-v1.37.4+k3s1}"
+curl -sfL https://get.k3s.io | sudo INSTALL_K3S_VERSION="${K3S_VERSION}" sh -s - --node-name trustant
+sudo k3s --version | grep -F "${K3S_VERSION}"
 
 while ! sudo k3s kubectl get storageclass | grep default
 do sleep 1
