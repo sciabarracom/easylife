@@ -83,6 +83,42 @@ if [ -x /usr/local/bin/k3s-killall.sh ]; then
 fi
 sync
 
+# The package does not ship the cluster CA: server/tls is excluded below, so
+# k3s generates a new CA at its first start on the target. The datastore,
+# however, still holds the BUILD cluster's CA bundle, in the kube-root-ca.crt
+# ConfigMap of every namespace, which is what each pod mounts to verify the
+# API server. A pod that starts on the target before k3s has republished the
+# new CA gets the build one, reads it once and then fails every API call with
+# "x509: certificate signed by unknown authority" until it is restarted: for
+# CoreDNS that is no DNS in the cluster, for Traefik no routes (404 on
+# everything). So the bundle goes the same way as the CA: out of the package.
+# Without the ConfigMap the kubelet holds each pod until the controller
+# manager has created it again, with the CA of that install.
+K3S_DB="/var/lib/rancher/k3s/server/db/state.db"
+if [ ! -f "${K3S_DB}" ]; then
+    echo "Missing required file: ${K3S_DB}" >&2
+    exit 1
+fi
+echo "Removing the build cluster's CA bundle (kube-root-ca.crt) from the datastore..."
+sudo python3 - "${K3S_DB}" <<'PY'
+import sqlite3, sys
+
+# k3s (kine) keeps every revision of a key as a row of the `kine` table. k3s
+# is stopped, so the rows can go; closing the connection folds the WAL back.
+KEYS = "/registry/configmaps/%/kube-root-ca.crt"
+db = sqlite3.connect(sys.argv[1])
+with db:
+    removed = db.execute("DELETE FROM kine WHERE name LIKE ?", (KEYS,)).rowcount
+left = db.execute("SELECT count(*) FROM kine WHERE name LIKE ?", (KEYS,)).fetchone()[0]
+check = db.execute("PRAGMA integrity_check").fetchone()[0]
+db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+db.close()
+print(f"removed {removed} rows, {left} left, integrity {check}")
+# removed is 0 when package.sh runs twice without a k3s start in between.
+if left != 0 or check != "ok":
+    sys.exit("the CA bundle was not removed cleanly from the k3s datastore")
+PY
+
 mkdir -p /var/tmp
 # Staging dir holds ONLY the DEBIAN/ packaging metadata. Every payload file —
 # including the generated helper scripts — lives at its real on-disk location
