@@ -160,13 +160,30 @@ setup:
 | --- | --- |
 | `.local/bin/ops` | the `ops` CLI, on `PATH` via `.bashrc` |
 | `.ops` | the ops configuration: downloaded olaris tree, `config.json` |
-| `.ops/tmp/kubeconfig` | the bundled cluster's credentials, where `ops` looks for them |
+| `.ops/tmp/kubeconfig` | the cluster's credentials, where `ops` looks for them; not shipped, written at install time (see below) |
 | `workspace` | the per-app workspace area |
 | `.bashrc` / `.profile` | `OPS_REPO`, `OPS_BRANCH` and `PATH`; `.profile` just sources `.bashrc`, so login and non-login shells agree |
 
 ```bash
 sudo -iu trustant ops -info
 ```
+
+### Cluster credentials
+
+The package ships no cluster credentials, so holding the `.deb` gives no access
+to any installation. `package.sh` leaves out the certificate authorities and
+certificates (`server/tls`), the passwd file and control-plane kubeconfigs
+(`server/cred`), the join tokens, the node's own certificates and keys
+(`agent/*.crt`, `*.key`, `*.kubeconfig`) and both copies of the admin
+kubeconfig. It also deletes from the k3s datastore the `/bootstrap/` key, from
+which k3s would otherwise restore the build cluster's CAs, and the `k3s-serving`
+secret. The build fails if any of these is found in the payload.
+
+On its first start on the target k3s therefore generates new CAs, keys and
+tokens. The postinst waits for the API server, copies the new
+`/etc/rancher/k3s/k3s.yaml` to `/home/trustant/.ops/tmp/kubeconfig` (mode 0600,
+owned by `trustant`) and makes the controller reissue the service account
+tokens stored in secrets, which were signed with the build cluster's key.
 
 The platform is then reachable locally at <http://trustant.miniops.me>, or over
 an SSH tunnel for a remote host:
@@ -176,6 +193,7 @@ ssh -L <port>:127.0.0.1:80 <your-server>
 # then browse http://trustant.miniops.me:<port>
 ```
 
-Removal (`apt-get remove`) stops k3s and wipes `/var/lib/rancher/k3s` but leaves
+Removal (`apt-get remove`) stops k3s and wipes `/var/lib/rancher/k3s` and the
+generated credentials (`/etc/rancher/k3s`, the trustant kubeconfig) but leaves
 user data under `/home/trustant`; `apt-get purge truserverless` removes that
 too.

@@ -7,6 +7,12 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     # Full cleanup of the k3s state tree. dpkg leaves non-empty dirs (and any
     # files k3s recreated at runtime) behind, so remove it explicitly.
     rm -rf /var/lib/rancher/k3s
+
+    # The credentials generated at install time are not dpkg's files, and they
+    # belong to the cluster just wiped.
+    rm -rf /etc/rancher/k3s /etc/rancher/node
+    rmdir /etc/rancher 2>/dev/null || true
+    rm -f /home/trustant/.ops/tmp/kubeconfig
 fi
 
 # The trustant account and its home survive a plain remove: dpkg takes back the
