@@ -98,8 +98,9 @@ trap cleanup EXIT
 # platform can be driven by a dedicated unprivileged account. setup.sh already
 # created this home on the build host and ran `ops -update` as that user, so
 # ${TRUHOME}/.ops is the real, trustant-owned config tree; we only top it up
-# with the CLI, the kubeconfig and the shell environment, then tar it from its
-# real location like everything else.
+# with the CLI and the shell environment, then tar it from its real location
+# like everything else. The kubeconfig is NOT shipped: the postinst writes it
+# from the credentials the target's own k3s generates.
 TRUHOME="/home/trustant"
 
 # Fall back to the build operator's own ~/.ops if setup.sh did not run as
@@ -109,7 +110,7 @@ if [ ! -d "${OPS_CONFIG_SRC}" ]; then
     OPS_CONFIG_SRC="${HOME}/.ops"
 fi
 
-for f in /usr/bin/ops "${OPS_CONFIG_SRC}" /etc/rancher/k3s/k3s.yaml; do
+for f in /usr/bin/ops "${OPS_CONFIG_SRC}"; do
     if [ ! -e "$f" ]; then
         echo "Missing required file: $f" >&2
         exit 1
@@ -130,10 +131,12 @@ if [ "${OPS_CONFIG_SRC}" != "${TRUHOME}/.ops" ]; then
     sudo cp -a "${OPS_CONFIG_SRC}" "${TRUHOME}/.ops"
 fi
 
-# The cluster credentials, where ops expects to find them.
+# Where ops expects the cluster credentials. Only the directory ships: the
+# kubeconfig holds the cluster admin client certificate and key, so the postinst
+# writes it on the target from the credentials generated there. Remove any copy
+# left on the build host (a previous build, or the operator's ~/.ops fallback).
 sudo install -d -m 0755 "${TRUHOME}/.ops/tmp"
-sudo cp /etc/rancher/k3s/k3s.yaml "${TRUHOME}/.ops/tmp/kubeconfig"
-sudo chmod 0600 "${TRUHOME}/.ops/tmp/kubeconfig"
+sudo rm -f "${TRUHOME}/.ops/tmp/kubeconfig"
 
 # The per-app workspace area, shipped with the right ownership rather than
 # created by the postinst.
@@ -171,7 +174,6 @@ FILES=(
     /usr/local/bin/crictl
     /usr/local/bin/k3s-killall.sh
     /usr/local/bin/k3s-uninstall.sh
-    /etc/rancher/k3s/k3s.yaml
     /etc/systemd/system/k3s.service
     /etc/systemd/system/k3s.service.env
 )
@@ -197,6 +199,67 @@ if [ ! -d "${K3S_SUBTREE}" ]; then
     echo "Missing required directory: ${K3S_SUBTREE}" >&2
     exit 1
 fi
+
+# --- Cluster identity -------------------------------------------------------
+# Nothing that identifies or grants access to the build cluster may ship: every
+# installation must generate its own certificate authorities, keys, tokens and
+# kubeconfig, otherwise whoever holds the package holds valid admin credentials
+# for every installation.
+#
+# Excluding the files is not enough. k3s keeps a copy of the CAs, the service
+# account key and the passwd file in the datastore (the /bootstrap/<token hash>
+# key, encrypted with server/token) and restores them at startup when they are
+# missing on disk. So the bootstrap key is deleted from the datastore here, and
+# with neither the files nor the bootstrap key k3s generates everything anew on
+# its first start on the target. The k3s-serving secret (the API serving
+# certificate and key, signed by the build CA) is deleted for the same reason.
+# VACUUM drops the deleted rows from the file, not just from the index.
+#
+# The build host keeps its own files on disk, so its k3s simply saves the
+# bootstrap key again if it is restarted.
+K3S_DB="/var/lib/rancher/k3s/server/db/state.db"
+if ! command -v sqlite3 >/dev/null 2>&1; then
+    echo "sqlite3 is required to strip the cluster identity (run setup.sh)" >&2
+    exit 1
+fi
+if ! sudo test -f "${K3S_DB}"; then
+    echo "Missing k3s datastore: ${K3S_DB}" >&2
+    exit 1
+fi
+echo "Stripping the cluster identity from ${K3S_DB}..."
+sudo sqlite3 "${K3S_DB}" <<'SQL'
+DELETE FROM kine WHERE name LIKE '/bootstrap/%';
+DELETE FROM kine WHERE name = '/registry/secrets/kube-system/k3s-serving';
+PRAGMA wal_checkpoint(TRUNCATE);
+VACUUM;
+SQL
+LEFT="$(sudo sqlite3 "${K3S_DB}" "SELECT count(*) FROM kine WHERE name LIKE '/bootstrap/%' OR name = '/registry/secrets/kube-system/k3s-serving';")"
+if [ "${LEFT}" != "0" ]; then
+    echo "Cluster identity still present in ${K3S_DB} (${LEFT} rows)" >&2
+    exit 1
+fi
+
+# Credential files left out of the package; k3s recreates all of them at start.
+# The patterns are anchored and '*' does not cross '/', so they match only these
+# exact locations and never a file inside a container image under agent/.
+K3S_STATE="./var/lib/rancher/k3s"
+SECRET_EXCLUDES=(
+    --anchored --no-wildcards-match-slash
+    # CAs, service account key and every certificate signed by them.
+    --exclude="${K3S_STATE}/server/tls"
+    # passwd, IPsec key and the control-plane kubeconfigs.
+    --exclude="${K3S_STATE}/server/cred"
+    # The cluster join tokens.
+    --exclude="${K3S_STATE}/server/token"
+    --exclude="${K3S_STATE}/server/node-token"
+    --exclude="${K3S_STATE}/server/agent-token"
+    # The node's own certificates, keys and kubeconfigs.
+    --exclude="${K3S_STATE}/agent/*.crt"
+    --exclude="${K3S_STATE}/agent/*.key"
+    --exclude="${K3S_STATE}/agent/*.kubeconfig"
+    # The admin kubeconfig, should a copy be in the trustant home.
+    --exclude="./home/trustant/.ops/tmp/kubeconfig"
+)
 
 # The k3s drop-ins (the blockports.conf firewall) exist only when prepare.sh
 # deployed trustant; the directory is bundled as a whole when present.
@@ -250,11 +313,11 @@ sudo tar --create --numeric-owner \
     -C / \
     --no-recursion -T "${MEMBERS_FILE}"
 
-# Pass 2: append the k3s subtree recursively, excluding per-node TLS material.
+# Pass 2: append the k3s subtree recursively, without the cluster credentials.
 sudo tar --append --numeric-owner \
     -f "${DATA_TAR_RAW}" \
     -C / \
-    --exclude='./var/lib/rancher/k3s/server/tls' \
+    "${SECRET_EXCLUDES[@]}" \
     ".${K3S_SUBTREE}"
 
 # Pass 3: append the other trees recursively: the staged trustant home (owned
@@ -264,13 +327,29 @@ for t in "${TREES[@]}"; do
     sudo tar --append --numeric-owner \
         -f "${DATA_TAR_RAW}" \
         -C / \
+        "${SECRET_EXCLUDES[@]}" \
         ".${t}"
 done
+
+# Refuse to build a package that carries cluster credentials, whatever the
+# reason they slipped through.
+LEAKED="$(sudo tar --list -f "${DATA_TAR_RAW}" | grep -E \
+    -e '^\./etc/rancher/' \
+    -e '^\./var/lib/rancher/k3s/server/(tls|cred)(/|$)' \
+    -e '^\./var/lib/rancher/k3s/server/(token|node-token|agent-token)$' \
+    -e '^\./var/lib/rancher/k3s/agent/[^/]+\.(crt|key|kubeconfig)$' \
+    -e '^\./home/trustant/\.ops/tmp/kubeconfig$' || true)"
+if [ -n "${LEAKED}" ]; then
+    echo "Refusing to package cluster credentials:" >&2
+    printf '%s\n' "${LEAKED}" >&2
+    exit 1
+fi
 
 # Compress to data.tar.zst.
 sudo zstd -q -f --rm "${DATA_TAR_RAW}" -o "${DATA_TAR}"
 
-# Installed-Size = uncompressed payload size, minus the excluded TLS dir.
+# Installed-Size = uncompressed payload size, minus the excluded TLS dir (the
+# other excluded credentials are a few kilobytes).
 INSTALLED_SIZE=$(
     {
         for f in "${FILES[@]}"; do sudo du -sk "$f"; done

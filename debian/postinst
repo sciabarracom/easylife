@@ -2,8 +2,8 @@
 set -e
 
 groupadd --gid 769 trustant 2>/dev/null || true
-# --no-create-home: the whole home (ops CLI, .ops config, kubeconfig, workspace)
-# ships in the package, already owned 769:769.
+# --no-create-home: the whole home (ops CLI, .ops config, workspace) ships in
+# the package, already owned 769:769. The kubeconfig is written below.
 useradd --uid 769 --gid 769 --no-create-home --home-dir /home/trustant --shell /bin/bash trustant 2>/dev/null || true
 # Re-assert ownership in case the uid/gid had to be allocated differently.
 chown -R trustant:trustant /home/trustant 2>/dev/null || true
@@ -13,9 +13,59 @@ trustant ALL=(ALL) NOPASSWD:ALL
 SUDOERS
 chmod 0440 /etc/sudoers.d/trustant
 
+# The package ships no cluster credentials: no certificate authorities, keys,
+# tokens or kubeconfig. k3s generates them all on this first start, so they are
+# unique to this installation. Drop any kubeconfig left by an earlier
+# installation, so the one waited for below is known to be the new one.
+KUBECONFIG_SRC=/etc/rancher/k3s/k3s.yaml
+KUBECONFIG_DST=/home/trustant/.ops/tmp/kubeconfig
+K3S=/usr/local/bin/k3s
+rm -f "$KUBECONFIG_SRC" "$KUBECONFIG_DST"
+
 systemctl daemon-reload
 systemctl enable k3s.service
 systemctl start k3s.service
+
+echo "Waiting for k3s to generate the cluster credentials..."
+READY=""
+for _ in $(seq 1 150); do
+    if [ -s "$KUBECONFIG_SRC" ] && "$K3S" kubectl get --raw /readyz >/dev/null 2>&1; then
+        READY=1
+        break
+    fi
+    sleep 2
+done
+if [ -z "$READY" ]; then
+    cat >&2 <<'MSG'
+ERROR: k3s did not become ready within 5 minutes, so the cluster access
+configuration could not be generated. Check it with:
+
+    journalctl -u k3s.service
+
+then complete the installation with:
+
+    sudo dpkg --configure -a
+MSG
+    exit 1
+fi
+
+# The trustant user's access to the cluster, where ops looks for it.
+mkdir -p /home/trustant/.ops/tmp
+chown trustant:trustant /home/trustant/.ops /home/trustant/.ops/tmp
+install -m 0600 -o trustant -g trustant "$KUBECONFIG_SRC" "$KUBECONFIG_DST"
+
+# Service account tokens stored in secrets were signed with the build cluster's
+# key, which did not ship, so they are no longer valid. Removing the token makes
+# the controller issue a new one. Best effort: pods use projected tokens, which
+# are always issued anew.
+"$K3S" kubectl get secrets -A \
+    --field-selector type=kubernetes.io/service-account-token \
+    -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}' 2>/dev/null |
+while read -r ns name; do
+    [ -n "$name" ] || continue
+    "$K3S" kubectl -n "$ns" patch secret "$name" --type=json \
+        -p '[{"op":"remove","path":"/data/token"}]' >/dev/null 2>&1 || true
+done
 
 cat <<'MSG'
 **************************************************************************************

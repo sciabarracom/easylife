@@ -4,7 +4,7 @@ cd "$(dirname $0)"
 
 echo "=== prepare user trustant ==="
 
-sudo apt-get update && sudo apt-get install -y iptables zstd binutils
+sudo apt-get update && sudo apt-get install -y iptables zstd binutils sqlite3
 
 sudo userdel trustant || true
 sudo groupdel trustant || true
