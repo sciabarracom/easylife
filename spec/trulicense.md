@@ -36,5 +36,5 @@ if there is an existing token notifies there is one and ask if replacing y/b
 then shows the token and says: write down this token it won't be shown again
 
 5. there is also --reset command that will clean the proxy and the user provisioning
-
-
+it also removes the https created by setup-ssl.sh (see [007-setup-ssl.md](./007-setup-ssl.md)):
+the ingresses and secrets labelled app.kubernetes.io/name=trulicense-proxy and the cron files /etc/cron.d/trulicense-proxy-ssl-*

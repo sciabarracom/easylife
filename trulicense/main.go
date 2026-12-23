@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -101,6 +102,19 @@ func resetAll(k *Kube, in *bufio.Reader) error {
 		"configmap/"+proxyName, "secret/"+tokenSecret)
 	if err != nil {
 		return err
+	}
+	// HTTPS set up by setup-ssl.sh: the trulicense-proxy-ssl-<domain> secrets
+	// and ingresses carry the proxy label, and the cron files would install
+	// them again.
+	if _, err := k.kubectl("", "-n", namespace, "delete", "ingress,secret",
+		"-l", "app.kubernetes.io/name="+proxyName); err != nil {
+		return err
+	}
+	crons, _ := filepath.Glob("/etc/cron.d/" + proxyName + "-ssl-*")
+	for _, f := range crons {
+		if err := os.Remove(f); err != nil {
+			return err
+		}
 	}
 	fmt.Println("Licence proxy and user provisioning token removed.")
 	return nil
