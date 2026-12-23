@@ -37,4 +37,8 @@ names (a port, a path, `localhost`, `*.miniops.me`) are skipped with a warning.
 | `ingress/trulicense-proxy` | `<host>` and `*.<host>` for each host |
 | `secret/openserverless-user-provisioning-token` | `token` |
 
-`-reset` asks for confirmation, then deletes all of them.
+`-reset` asks for confirmation, then deletes all of them. It also removes the
+HTTPS set up by [../setup-ssl.sh](../setup-ssl.sh): the secrets and ingresses
+labelled `app.kubernetes.io/name=trulicense-proxy` (named
+`trulicense-proxy-ssl-<domain>`) and the `/etc/cron.d/trulicense-proxy-ssl-*`
+files, which would install them again.
