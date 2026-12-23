@@ -37,4 +37,6 @@ then shows the token and says: write down this token it won't be shown again
 
 5. there is also --reset command that will clean the proxy and the user provisioning
 
-
+6. `-s <host>` installs in the proxy ingress the certbot certificate obtained
+by setup-ssl.sh and schedules its renewal with cron: see
+[007-setup-ssl.md](./007-setup-ssl.md)

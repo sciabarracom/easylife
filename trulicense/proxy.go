@@ -23,23 +23,45 @@ const (
 	s3URL = "http://seaweedfs.openserverless.svc.cluster.local:9000"
 )
 
-// provisionProxy adds hosts to the ones already provisioned, possibly by
-// other licences, and applies the proxy for all of them. Running it again with
-// the same hosts changes nothing.
-func provisionProxy(k *Kube, hosts []string) error {
-	current, err := k.kubectl("", "-n", namespace, "get", "configmap", proxyName,
-		"--ignore-not-found", "-o", "jsonpath={.data.hosts}")
-	if err != nil {
-		return err
-	}
-	all := mergeHosts(strings.Fields(current), hosts)
+// proxyLabels mark every resource of the proxy.
+var proxyLabels = obj{"app.kubernetes.io/name": proxyName}
 
-	manifest, err := json.Marshal(proxyManifests(all))
+// proxyState returns the hosts provisioned so far and the ones with TLS.
+func proxyState(k *Kube) (hosts, tlsHosts []string, err error) {
+	for key, dst := range map[string]*[]string{"hosts": &hosts, "tls": &tlsHosts} {
+		out, err := k.kubectl("", "-n", namespace, "get", "configmap", proxyName,
+			"--ignore-not-found", "-o", "jsonpath={.data."+key+"}")
+		if err != nil {
+			return nil, nil, err
+		}
+		*dst = strings.Fields(out)
+	}
+	return hosts, tlsHosts, nil
+}
+
+// applyProxy applies the proxy resources for hosts, with TLS for tlsHosts.
+func applyProxy(k *Kube, hosts, tlsHosts []string) error {
+	manifest, err := json.Marshal(proxyManifests(hosts, tlsHosts))
 	if err != nil {
 		return err
 	}
 	if _, err := k.kubectl(string(manifest), "apply", "-f", "-"); err != nil {
 		return fmt.Errorf("provisioning the proxy: %v", err)
+	}
+	return nil
+}
+
+// provisionProxy adds hosts to the ones already provisioned, possibly by
+// other licences, and applies the proxy for all of them, keeping the TLS
+// hosts. Running it again with the same hosts changes nothing.
+func provisionProxy(k *Kube, hosts []string) error {
+	current, tlsHosts, err := proxyState(k)
+	if err != nil {
+		return err
+	}
+	all := mergeHosts(current, hosts)
+	if err := applyProxy(k, all, tlsHosts); err != nil {
+		return err
 	}
 	for _, h := range all {
 		fmt.Printf("Provisioned http://%s and http://<app>.%s\n", h, h)
@@ -119,16 +141,17 @@ func proxyLocation(upstream, host string) string {
 
 type obj = map[string]any
 
-// proxyManifests returns the proxy resources as a List for `kubectl apply`.
-func proxyManifests(hosts []string) obj {
+// proxyManifests returns the proxy resources as a List for `kubectl apply`:
+// the TLS ingress is there only when some host has a certificate.
+func proxyManifests(hosts, tlsHosts []string) obj {
 	conf := nginxConf(hosts)
 	sum := sha256.Sum256([]byte(conf))
-	labels := obj{"app.kubernetes.io/name": proxyName}
+	labels := proxyLabels
 	meta := obj{"name": proxyName, "namespace": namespace, "labels": labels}
 
 	configMap := obj{
 		"apiVersion": "v1", "kind": "ConfigMap", "metadata": meta,
-		"data": obj{"hosts": strings.Join(hosts, "\n"), "default.conf": conf},
+		"data": obj{"hosts": strings.Join(hosts, "\n"), "tls": strings.Join(tlsHosts, "\n"), "default.conf": conf},
 	}
 
 	deployment := obj{
@@ -174,28 +197,44 @@ func proxyManifests(hosts []string) obj {
 		},
 	}
 
+	items := []obj{configMap, deployment, service, proxyIngress(proxyName, hosts, false)}
+	if len(tlsHosts) > 0 {
+		items = append(items, proxyIngress(tlsIngress, tlsHosts, true))
+	}
+	return obj{"apiVersion": "v1", "kind": "List", "items": items}
+}
+
+// proxyIngress sends <host> and *.<host> to the proxy for each host. With
+// withTLS it answers on websecure only, with the certificate installSSL
+// stored for each host.
+func proxyIngress(name string, hosts []string, withTLS bool) obj {
 	backend := obj{"service": obj{"name": proxyName, "port": obj{"number": 80}}}
-	var rules []obj
+	annotations := obj{
+		"traefik.ingress.kubernetes.io/transport.respondingTimeouts.idleTimeout":  "600",
+		"traefik.ingress.kubernetes.io/transport.respondingTimeouts.readTimeout":  "600",
+		"traefik.ingress.kubernetes.io/transport.respondingTimeouts.writeTimeout": "600",
+	}
+	spec := obj{"ingressClassName": "traefik"}
+	var rules, certs []obj
 	for _, h := range hosts {
-		for _, host := range []string{h, "*." + h} {
+		names := []string{h, "*." + h}
+		for _, host := range names {
 			rules = append(rules, obj{
 				"host": host,
 				"http": obj{"paths": []obj{{"path": "/", "pathType": "Prefix", "backend": backend}}},
 			})
 		}
+		certs = append(certs, obj{"hosts": names, "secretName": tlsSecretPrefix + h})
 	}
-	ingress := obj{
+	spec["rules"] = rules
+	if withTLS {
+		annotations["traefik.ingress.kubernetes.io/router.entrypoints"] = "websecure"
+		annotations["traefik.ingress.kubernetes.io/router.tls"] = "true"
+		spec["tls"] = certs
+	}
+	return obj{
 		"apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
-		"metadata": obj{
-			"name": proxyName, "namespace": namespace, "labels": labels,
-			"annotations": obj{
-				"traefik.ingress.kubernetes.io/transport.respondingTimeouts.idleTimeout":  "600",
-				"traefik.ingress.kubernetes.io/transport.respondingTimeouts.readTimeout":  "600",
-				"traefik.ingress.kubernetes.io/transport.respondingTimeouts.writeTimeout": "600",
-			},
-		},
-		"spec": obj{"ingressClassName": "traefik", "rules": rules},
+		"metadata": obj{"name": name, "namespace": namespace, "labels": proxyLabels, "annotations": annotations},
+		"spec":     spec,
 	}
-
-	return obj{"apiVersion": "v1", "kind": "List", "items": []obj{configMap, deployment, service, ingress}}
 }

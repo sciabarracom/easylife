@@ -6,6 +6,7 @@ Activates a Trustant licence on a local OpenServerless installation. See
 
 ```bash
 sudo trulicense          # paste the licence when asked
+sudo trulicense -s <host>  # install the certbot certificate of a licensed host
 sudo trulicense -reset   # remove the proxy and the provisioning token
 ```
 
@@ -37,4 +38,26 @@ names (a port, a path, `localhost`, `*.miniops.me`) are skipped with a warning.
 | `ingress/trulicense-proxy` | `<host>` and `*.<host>` for each host |
 | `secret/openserverless-user-provisioning-token` | `token` |
 
-`-reset` asks for confirmation, then deletes all of them.
+## HTTPS
+
+`../setup-ssl.sh` gets a Let's Encrypt certificate for `<host>` and `*.<host>`
+through DNSimple; `sudo trulicense -s <host>` then installs it (see
+[../spec/007-setup-ssl.md](../spec/007-setup-ssl.md)). It asks nothing:
+
+1. `<host>` must be one of the provisioned hosts;
+2. the certificate in `/etc/letsencrypt/live/<host>` must be valid and cover
+   `<host>` and `*.<host>`;
+3. it is stored in the secret `trulicense-tls-<host>` and published by the
+   ingress `trulicense-proxy-tls` on Traefik's `websecure` entrypoint. The
+   HTTP ingress is unchanged, so `http://` keeps working;
+4. `/etc/cron.d/trulicense-ssl` runs every day, for each TLS host,
+   `certbot renew` and `trulicense -s <host>` again.
+
+| Resource | Content |
+| --- | --- |
+| `configmap/trulicense-proxy` key `tls` | hosts with a certificate |
+| `secret/trulicense-tls-<host>` | `tls.crt`, `tls.key` |
+| `ingress/trulicense-proxy-tls` | `<host>` and `*.<host>` with TLS |
+| `/etc/cron.d/trulicense-ssl` | daily renewal and reinstall |
+
+`-reset` asks for confirmation, then deletes all of them, HTTPS included.

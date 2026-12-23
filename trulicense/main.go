@@ -1,6 +1,7 @@
 // trulicense activates a Trustant licence: it validates the licence signature,
 // provisions in the openserverless namespace an nginx proxy that publishes the
-// licensed hosts, and creates the user provisioning token. See
+// licensed hosts, and creates the user provisioning token; -s installs a
+// certbot certificate for a host. See
 // ../spec/trulicense.md.
 package main
 
@@ -18,15 +19,16 @@ const namespace = "openserverless"
 
 func main() {
 	reset := flag.Bool("reset", false, "remove the licence proxy and the user provisioning token")
+	ssl := flag.String("s", "", "install the certbot certificate of `host` in the proxy ingress and schedule its renewal")
 	flag.Parse()
 
-	if err := run(*reset); err != nil {
+	if err := run(*reset, *ssl); err != nil {
 		fmt.Fprintf(os.Stderr, "trulicense: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run(reset bool) error {
+func run(reset bool, ssl string) error {
 	if err := dropToRoot(); err != nil {
 		return err
 	}
@@ -36,6 +38,9 @@ func run(reset bool) error {
 	k := &Kube{}
 	if err := k.checkCluster(); err != nil {
 		return err
+	}
+	if ssl != "" {
+		return installSSL(k, ssl)
 	}
 	in := bufio.NewReader(os.Stdin)
 
@@ -100,6 +105,9 @@ func resetAll(k *Kube, in *bufio.Reader) error {
 		"deployment/"+proxyName, "service/"+proxyName, "ingress/"+proxyName,
 		"configmap/"+proxyName, "secret/"+tokenSecret)
 	if err != nil {
+		return err
+	}
+	if err := resetSSL(k); err != nil {
 		return err
 	}
 	fmt.Println("Licence proxy and user provisioning token removed.")

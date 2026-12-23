@@ -2,8 +2,12 @@ package main
 
 import (
 	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
+	"math/big"
 	"strings"
 	"testing"
 	"time"
@@ -104,14 +108,80 @@ func TestNginxConf(t *testing.T) {
 }
 
 func TestProxyManifests(t *testing.T) {
-	data, err := json.Marshal(proxyManifests([]string{"foo.n7s.co"}))
+	data, err := json.Marshal(proxyManifests([]string{"foo.n7s.co", "bar.n7s.co"}, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := string(data)
-	for _, want := range []string{`"host":"foo.n7s.co"`, `"host":"*.foo.n7s.co"`, `"ingressClassName":"traefik"`, `"hosts":"foo.n7s.co"`} {
+	for _, want := range []string{`"host":"foo.n7s.co"`, `"host":"*.foo.n7s.co"`, `"ingressClassName":"traefik"`, `"hosts":"foo.n7s.co\nbar.n7s.co"`} {
 		if !strings.Contains(s, want) {
 			t.Errorf("missing %s", want)
+		}
+	}
+	if strings.Contains(s, tlsIngress) || strings.Contains(s, "secretName") {
+		t.Errorf("unexpected TLS without TLS hosts: %s", s)
+	}
+
+	data, _ = json.Marshal(proxyManifests([]string{"foo.n7s.co", "bar.n7s.co"}, []string{"foo.n7s.co"}))
+	s = string(data)
+	for _, want := range []string{`"name":"trulicense-proxy-tls"`, `"tls":"foo.n7s.co"`,
+		`"tls":[{"hosts":["foo.n7s.co","*.foo.n7s.co"],"secretName":"trulicense-tls-foo.n7s.co"}]`,
+		`"traefik.ingress.kubernetes.io/router.entrypoints":"websecure"`} {
+		if !strings.Contains(s, want) {
+			t.Errorf("missing %s in %s", want, s)
+		}
+	}
+	if strings.Contains(s, "trulicense-tls-bar.n7s.co") {
+		t.Errorf("TLS for a host without certificate: %s", s)
+	}
+}
+
+// selfSigned returns a PEM certificate and key for the DNS names.
+func selfSigned(t *testing.T, notAfter time.Time, names ...string) (cert, key []byte) {
+	t.Helper()
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: names,
+		NotBefore: notAfter.Add(-time.Hour), NotAfter: notAfter}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkcs8, _ := x509.MarshalPKCS8PrivateKey(priv)
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8})
+}
+
+func TestCheckCert(t *testing.T) {
+	now := time.Now()
+	cert, key := selfSigned(t, now.Add(time.Hour), "foo.n7s.co", "*.foo.n7s.co")
+	if exp, err := checkCert(cert, key, "foo.n7s.co", now); err != nil || exp.Before(now) {
+		t.Fatalf("good certificate: %v %v", exp, err)
+	}
+	if _, err := checkCert(cert, key, "foo.n7s.co", now.Add(2*time.Hour)); err == nil {
+		t.Error("expired: expected an error")
+	}
+	if _, err := checkCert(cert, key, "bar.n7s.co", now); err == nil {
+		t.Error("other host: expected an error")
+	}
+	_, otherKey := selfSigned(t, now.Add(time.Hour), "foo.n7s.co")
+	if _, err := checkCert(cert, otherKey, "foo.n7s.co", now); err == nil {
+		t.Error("key mismatch: expected an error")
+	}
+	noWildcard, key2 := selfSigned(t, now.Add(time.Hour), "foo.n7s.co")
+	if _, err := checkCert(noWildcard, key2, "foo.n7s.co", now); err == nil {
+		t.Error("no wildcard: expected an error")
+	}
+}
+
+func TestCronConf(t *testing.T) {
+	conf := cronConf([]string{"a.n7s.co", "b.n7s.co"})
+	for _, want := range []string{
+		"PATH=/usr/local/sbin:/usr/local/bin:",
+		"17 3 * * * root certbot renew --quiet --cert-name a.n7s.co && /usr/bin/trulicense -s a.n7s.co >/dev/null\n",
+		"--cert-name b.n7s.co && /usr/bin/trulicense -s b.n7s.co",
+	} {
+		if !strings.Contains(conf, want) {
+			t.Errorf("missing %q in:\n%s", want, conf)
 		}
 	}
 }

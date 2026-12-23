@@ -27,6 +27,7 @@ system packages, create a `trustant` user and take over k3s on the host.
 | [index.sh](index.sh) | Regenerates the bucket's `index.html` and `index.json` |
 | [trudoctor/](trudoctor/) | Diagnostic tool, built by `prepare.sh` and shipped setuid root as `/usr/bin/trudoctor` |
 | [trulicense/](trulicense/) | Licence activation, built by `prepare.sh` and shipped setuid root as `/usr/bin/trulicense` |
+| [setup-ssl.sh](setup-ssl.sh) | On the installed server: Let's Encrypt certificate for a domain and its wildcard through DNSimple, installed by `trulicense -s` — [007-setup-ssl.md](007-setup-ssl.md) |
 | [.github/workflows/build.yml](.github/workflows/build.yml) | Runs all four, for amd64 and arm64 |
 
 Build output goes to `../dist` — a sibling of this directory, not inside it.
